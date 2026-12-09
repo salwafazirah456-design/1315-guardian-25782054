@@ -249,287 +249,63 @@ def poll_all(devices, policy, max_workers=7):
 
 
 
-
-
-def run_ansible(hosts):
-
-    limit_str = ",".join(sorted(set(hosts)))
-
-    cmd = ["ansible-playbook", "-i", INVENTORY_FILE, PLAYBOOK, "--limit", limit_str]
-
-    try:
-
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-
-        recap = p.stdout.split("PLAY RECAP")[-1].strip() if "PLAY RECAP" in p.stdout else p.stderr.strip()
-
-        return p.returncode, recap, limit_str
-
-    except Exception as e:
-
-        return 1, str(e), limit_str
-
-
-
-
-
-def append_report(report_file, text):
-
-    with open(report_file, "a") as f:
-
-        f.write(text + "\n")
-
-
-
-
-
 def main():
 
     policy = load_policy()
 
     devices = load_devices(INVENTORY_FILE)
 
-    xyz = str(policy["npm_xyz"])
-
     interval = int(policy["guardian"]["poll_interval"])
-
-    max_attempts = int(policy["guardian"]["max_heal_attempts"])
-
-
-
-    csv_file = f"monitoring_log_{xyz}.csv"
-
-    report_file = f"incident_report_{xyz}.md"
-
-
-
-    if not os.path.exists(csv_file):
-
-        with open(csv_file, "w", newline="") as f:
-
-            writer = csv.writer(f)
-
-            writer.writerow(["timestamp", "cycle", "device", "code", "item", "expected", "actual", "status", "action"])
-
-
-
-    dev_names = ", ".join([d["name"] for d in devices])
-
-    print(f"[GUARDIAN-{xyz}] monitoring {dev_names} every {interval}s")
 
 
 
     cycle = 0
 
-    incident = None
+    try:
 
-    incident_counter = 0
+        while True:
 
-    prev_drifted_keys = set()
+            cycle += 1
 
+            print(f"\n=== cycle {cycle} ===")
 
+            t0 = time.time()
 
-    while True:
-
-        cycle += 1
-
-        now_dt = datetime.now()
-
-        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-
-        print(f"\n[{now_str}] === cycle {cycle} ===")
+            results = poll_all(devices, policy)
 
 
 
-        t0 = time.time()
+            for name, checks, err in results:
 
-        results = poll_all(devices, policy, max_workers=7)
+                if err:
 
-        elapsed = time.time() - t0
+                    print(f"[ERR] {name}: {err}")
 
+                    continue
 
+                drifts = [c for c in checks if c[4] == "DRIFT"]
 
-        drifted_devices = []
+                if not drifts:
 
-        drifted_rows = []
-
-        unreachable_devices = []
-
-        all_rows = []
-
-
-
-        for dev_name, checks, err in results:
-
-            if err:
-
-                unreachable_devices.append(dev_name)
-
-                print(f"[UNREACHABLE] {dev_name}: {err}")
-
-                all_rows.append([now_str, cycle, dev_name, "CONN", "ssh", "reachable", "UNREACHABLE", "UNREACHABLE", "NONE"])
-
-                continue
-
-
-
-            for code, item, expected, actual, status in checks:
-
-                if status == "COMPLIANT":
-
-                    print(f"[OK] {dev_name} {code} {item}")
+                    print(f"[OK] {name}")
 
                 else:
 
-                    print(f"[DRIFT] {dev_name} {code} {item}: expected {expected}, actual {actual}")
+                    for cid, item, exp, act, _ in drifts:
 
-                    drifted_devices.append(dev_name)
+                        print(f"[DRIFT] {name} | {cid} ({item}) expected={exp} actual={act}")
 
-                    drifted_rows.append((dev_name, code, item, expected, actual))
 
-                all_rows.append([now_str, cycle, dev_name, code, item, expected, actual, status, "NONE"])
 
+            elapsed = time.time() - t0
 
+            print(f"polled {len(devices)} devices in {elapsed:.2f}s")
 
-        print(f"polled {len(devices)} devices in {elapsed:.1f}s")
+            time.sleep(interval)
 
+    except KeyboardInterrupt:
 
-
-        cycle_action = "NONE"
-
-        current_drifted_keys = {(r[0], r[1]) for r in drifted_rows}
-
-
-
-        if drifted_rows:
-
-            if incident is None:
-
-                incident_counter += 1
-
-                incident = {
-
-                    "id": incident_counter,
-
-                    "start_dt": now_dt,
-
-                    "attempts": 0,
-
-                    "escalated": False,
-
-                }
-
-                table_lines = [
-
-                    f"\n## Incident #{incident['id']} detected {now_str}",
-
-                    "| Device | Code | Item | Expected | Actual |",
-
-                    "| --- | --- | --- | --- | --- |",
-
-                ]
-
-                for d_name, code, item, exp, act in drifted_rows:
-
-                    table_lines.append(f"| {d_name} | {code} | {item} | {exp} | {act} |")
-
-                append_report(report_file, "\n".join(table_lines))
-
-
-
-            if incident["attempts"] < max_attempts:
-
-                incident["attempts"] += 1
-
-                targets = sorted(set(drifted_devices))
-
-                print(f"[AUTO-HEAL] attempt {incident['attempts']}/{max_attempts}: {PLAYBOOK} --limit {','.join(targets)}")
-
-                rc, recap, limit_str = run_ansible(targets)
-
-                print(f"PLAY RECAP\n{recap}")
-
-                cycle_action = "TRIGGER_ANSIBLE"
-
-                append_report(
-
-                    report_file,
-
-                    f"\n### Remediation attempt {incident['attempts']}\n"
-
-                    f"`--limit {limit_str}` exit {rc}\n```\n{recap}\n```"
-
-                )
-
-            else:
-
-                print("[ESCALATE] auto-heal limit reached, waiting for a human")
-
-                cycle_action = "ESCALATE_HUMAN"
-
-                if not incident["escalated"]:
-
-                    incident["escalated"] = True
-
-                    append_report(
-
-                        report_file,
-
-                        f"\n### Escalation ({now_str})\n"
-
-                        f"Still drifting after {max_attempts} remediation attempts."
-
-                    )
-
-
-
-        elif incident is not None and not unreachable_devices:
-
-            ttr = int((now_dt - incident["start_dt"]).total_seconds())
-
-            print(f"[RECOVERED] incident #{incident['id']} closed, time to recover {ttr}s")
-
-            cycle_action = "VERIFIED_RECOVERED"
-
-            append_report(
-
-                report_file,
-
-                f"\n### Verified recovered ({now_str})\n"
-
-                f"Time to recover: {ttr} s after {incident['attempts']} attempt(s)."
-
-            )
-
-            incident = None
-
-
-
-        for row in all_rows:
-
-            r_dev, r_code, r_status = row[2], row[3], row[7]
-
-            if r_status == "DRIFT":
-
-                row[8] = cycle_action
-
-            elif cycle_action == "VERIFIED_RECOVERED" and (r_dev, r_code) in prev_drifted_keys:
-
-                row[8] = "VERIFIED_RECOVERED"
-
-
-
-        with open(csv_file, "a", newline="") as f:
-
-            writer = csv.writer(f)
-
-            writer.writerows(all_rows)
-
-
-
-        prev_drifted_keys = current_drifted_keys
-
-        time.sleep(interval)
+        print("\nGuardian stopped by user.")
 
 
 
@@ -537,11 +313,5 @@ def main():
 
 if __name__ == "__main__":
 
-    try:
-
-        main()
-
-    except KeyboardInterrupt:
-
-        print("\n[GUARDIAN] stopped by user.")
+    main()
 
