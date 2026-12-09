@@ -1,0 +1,51 @@
+
+all:
+
+  vars:
+
+    ansible_network_os: cisco.ios.ios
+
+    ansible_connection: ansible.netcommon.network_cli
+
+    ansible_user: salwa
+
+    ansible_password: password
+
+  children:
+
+    routers:
+
+      hosts:
+
+        R1:
+
+          ansible_host: 10.0.137.187
+
+    switches:
+
+      hosts:
+
+        CORE:
+
+          ansible_host: 10.0.137.75
+
+        S1:
+
+          ansible_host: 10.0.137.26
+
+        S2:
+
+          ansible_host: 10.0.137.171
+
+        S3:
+
+          ansible_host: 10.0.137.219
+
+        S4:
+
+          ansible_host: 10.0.137.74
+
+        S5:
+
+          ansible_host: 10.0.137.122
+
