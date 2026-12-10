@@ -1,11 +1,8 @@
-
-#!/usr/bin/env python3
-
 import csv
 
 import os
 
-import subprocess
+import re
 
 import time
 
@@ -18,14 +15,11 @@ import yaml
 from netmiko import ConnectHandler
 
 
-
 PLAYBOOK = "deploy_golden.yaml"
 
 INVENTORY_FILE = "inventory.yaml"
 
 POLICY_FILE = "desired_state.yaml"
-
-
 
 
 
@@ -37,37 +31,52 @@ def load_policy():
 
 
 
+def load_devices():
 
-
-def load_devices(inv_file):
-
-    with open(inv_file, "r") as f:
+    with open(INVENTORY_FILE, "r") as f:
 
         inv = yaml.safe_load(f)
 
-    common = inv.get("all", {}).get("vars", {})
 
     devices = []
 
-    for role, group in inv.get("all", {}).get("children", {}).items():
+    children = inv.get("all", {}).get("children", {})
 
-        for name, host_vars in group.get("hosts", {}).items():
+    global_vars = inv.get("all", {}).get("vars", {})
+
+
+    for group_name, group_data in children.items():
+
+        role = "router" if "router" in group_name.lower() else "switch"
+
+        group_vars = group_data.get("vars", {})
+
+        hosts = group_data.get("hosts", {})
+
+
+        for host_name, host_vars in hosts.items():
+
+            host_vars = host_vars or {}
+
+            merged = {**global_vars, **group_vars, **host_vars}
 
             devices.append({
 
-                "name": name,
+                "name": host_name,
 
-                "role": "router" if role == "routers" else "switch",
+                "role": role,
 
                 "netmiko": {
 
                     "device_type": "cisco_ios",
 
-                    "host": host_vars["ansible_host"],
+                    "host": merged.get("ansible_host"),
 
-                    "username": host_vars.get("ansible_user", common.get("ansible_user")),
+                    "username": merged.get("ansible_user"),
 
-                    "password": host_vars.get("ansible_password", common.get("ansible_password")),
+                    "password": merged.get("ansible_password"),
+
+                    "secret": merged.get("ansible_become_password", merged.get("ansible_password")),
 
                     "timeout": 10,
 
@@ -79,19 +88,19 @@ def load_devices(inv_file):
 
 
 
-
-
 def check_hostname(conn, dev_name, xyz):
 
     expected = f"{dev_name}-{xyz}"
 
-    actual = conn.find_prompt().strip().rstrip("#>")
+    prompt = conn.find_prompt()
 
-    status = "COMPLIANT" if actual == expected else "DRIFT"
+    actual = prompt.strip("#> ")
 
-    return ("GS-01", "hostname", expected, actual, status)
+    if actual == expected:
 
+        return ("GS-01", "hostname", expected, actual, "COMPLIANT")
 
+    return ("GS-01", "hostname", expected, f"renamed to {actual}", "DRIFT")
 
 
 
@@ -103,121 +112,111 @@ def check_syslog(conn, syslog_ip):
 
     if expected in out:
 
-        return ("GS-02", "syslog", expected, expected, "COMPLIANT")
+        return ("GS-02", "syslog", expected, "present", "COMPLIANT")
 
-    actual = out.strip() if out.strip() else "missing"
-
-    return ("GS-02", "syslog", expected, actual, "DRIFT")
+    return ("GS-02", "syslog", expected, "missing", "DRIFT")
 
 
 
+def check_loopback(conn, lb_policy):
+
+    lb_name = lb_policy["name"]
+
+    exp_ip = lb_policy["ip"]
+
+    exp_desc = lb_policy["description"]
+
+    expected = f"up + {exp_ip} + {exp_desc}"
 
 
-def check_loopback(conn, lb_cfg):
+    out = conn.send_command(f"show running-config interface {lb_name}")
 
-    lb_name = lb_cfg["name"]
-
-    expected = f"up + {lb_cfg['ip']} + {lb_cfg['description']}"
-
-    out_ip = conn.send_command(f"show ip interface brief {lb_name}")
-
-    out_run = conn.send_command(f"show running-config interface {lb_name}")
-
-
-
-    if "Invalid" in out_ip or lb_name not in out_ip:
+    if "Invalid input" in out or not out.strip():
 
         return ("GS-03", lb_name, expected, "missing", "DRIFT")
 
 
+    if "shutdown" in out and "no shutdown" not in out:
 
-    line = [l for l in out_ip.splitlines() if lb_name in l][0]
-
-    parts = line.split()
-
-    ip_ok = (len(parts) >= 2 and parts[1] == lb_cfg["ip"])
-
-    up_ok = ("administratively down" not in line.lower() and "up" in line.lower())
-
-    desc_line = [l.strip() for l in out_run.splitlines() if l.strip().startswith("description ")]
-
-    actual_desc = desc_line[0].replace("description ", "", 1) if desc_line else "no description"
-
-    desc_ok = (actual_desc == lb_cfg["description"])
+        return ("GS-03", lb_name, expected, "shutdown", "DRIFT")
 
 
+    if f"ip address {exp_ip}" not in out:
 
-    if ip_ok and up_ok and desc_ok:
-
-        return ("GS-03", lb_name, expected, "OK", "COMPLIANT")
-
+        return ("GS-03", lb_name, expected, "wrong IP", "DRIFT")
 
 
-    reasons = []
+    desc_match = re.search(r"description\s+(.+)", out)
 
-    if not up_ok:
+    if not desc_match:
 
-        reasons.append("shutdown")
+        return ("GS-03", lb_name, expected, "missing description", "DRIFT")
 
-    if not ip_ok:
 
-        reasons.append(f"ip={parts[1] if len(parts) >= 2 else 'unset'}")
+    actual_desc = desc_match.group(1).strip()
 
-    if not desc_ok:
+    if actual_desc != exp_desc:
 
-        reasons.append(f"desc={actual_desc}")
+        return ("GS-03", lb_name, expected, f"renamed to {actual_desc}", "DRIFT")
 
-    return ("GS-03", lb_name, expected, ", ".join(reasons), "DRIFT")
+
+    return ("GS-03", lb_name, expected, "OK", "COMPLIANT")
 
 
 
+def check_vlan(conn, vlan_policy):
+
+    vlan_id = str(vlan_policy["id"])
+
+    exp_name = vlan_policy["name"]
+
+    item = f"VLAN {vlan_id}"
 
 
-def check_vlan(conn, vlan_cfg):
+    out = conn.send_command(f"show vlan id {vlan_id}")
 
-    vid = str(vlan_cfg["id"])
+    if "not found" in out.lower() or "invalid" in out.lower():
 
-    vname = vlan_cfg["name"]
+        return ("GS-04", item, exp_name, "missing", "DRIFT")
 
-    out = conn.send_command(f"show vlan id {vid}")
-
-    if "not found" in out.lower() or vid not in out:
-
-        return ("GS-04", f"VLAN {vid}", vname, "missing", "DRIFT")
 
     for line in out.splitlines():
 
         parts = line.split()
 
-        if parts and parts[0] == vid:
+        if parts and parts[0] == vlan_id:
 
-            actual_name = parts[1] if len(parts) >= 2 else "unknown"
+            actual_name = parts[1]
 
-            if actual_name == vname:
+            if actual_name == exp_name:
 
-                return ("GS-04", f"VLAN {vid}", vname, actual_name, "COMPLIANT")
+                return ("GS-04", item, exp_name, actual_name, "COMPLIANT")
 
-            return ("GS-04", f"VLAN {vid}", vname, f"renamed to {actual_name}", "DRIFT")
-
-    return ("GS-04", f"VLAN {vid}", vname, "missing", "DRIFT")
+            return ("GS-04", item, exp_name, f"renamed to {actual_name}", "DRIFT")
 
 
+    return ("GS-04", item, exp_name, "missing", "DRIFT")
 
 
 
 def poll_device(dev, policy):
 
-    xyz = str(policy["npm_xyz"])
+    name = dev["name"]
+
+    xyz = policy["npm_xyz"]
 
     syslog_ip = policy["syslog_server"]
+
 
     try:
 
         with ConnectHandler(**dev["netmiko"]) as conn:
 
+            conn.enable()
+
             checks = [
 
-                check_hostname(conn, dev["name"], xyz),
+                check_hostname(conn, name, xyz),
 
                 check_syslog(conn, syslog_ip),
 
@@ -231,21 +230,21 @@ def poll_device(dev, policy):
 
                 checks.append(check_vlan(conn, policy["switch_policy"]["critical_vlan"]))
 
-            return dev["name"], checks, None
+            return name, checks, None
 
     except Exception as e:
 
-        return dev["name"], [], str(e)
+        return name, [], str(e)
 
 
 
+def poll_all(devices, policy):
 
+    with ThreadPoolExecutor(max_workers=7) as pool:
 
-def poll_all(devices, policy, max_workers=7):
+        futures = [pool.submit(poll_device, d, policy) for d in devices]
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-
-        return list(pool.map(lambda d: poll_device(d, policy), devices))
+        return [f.result() for f in futures]
 
 
 
@@ -253,10 +252,35 @@ def main():
 
     policy = load_policy()
 
-    devices = load_devices(INVENTORY_FILE)
+    devices = load_devices()
 
-    interval = int(policy["guardian"]["poll_interval"])
+    xyz = policy["npm_xyz"]
 
+    interval = policy["guardian"]["poll_interval"]
+
+    csv_file = f"monitoring_log_{xyz}.csv"
+
+
+    file_exists = os.path.isfile(csv_file)
+
+    with open(csv_file, "a", newline="") as f:
+
+        writer = csv.writer(f)
+
+        if not file_exists:
+
+            writer.writerow([
+
+                "timestamp", "cycle", "device", "code",
+
+                "item", "expected", "actual", "status", "action"
+
+            ])
+
+
+    dev_names = ", ".join(d["name"] for d in devices)
+
+    print(f"[GUARDIAN-{xyz}] monitoring {dev_names} every {interval}s")
 
 
     cycle = 0
@@ -267,41 +291,69 @@ def main():
 
             cycle += 1
 
-            print(f"\n=== cycle {cycle} ===")
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-            t0 = time.time()
+            print(f"\n[{now_str}] === cycle {cycle} ===")
+
+
+            t_start = time.time()
 
             results = poll_all(devices, policy)
 
+            elapsed = time.time() - t_start
 
+
+            csv_rows = []
 
             for name, checks, err in results:
 
                 if err:
 
-                    print(f"[ERR] {name}: {err}")
+                    print(f"[UNREACHABLE] {name}: {err}")
+
+                    csv_rows.append([
+
+                        now_str, cycle, name, "CONN",
+
+                        "ssh", "reachable", "UNREACHABLE", "UNREACHABLE", "NONE"
+
+                    ])
 
                     continue
 
-                drifts = [c for c in checks if c[4] == "DRIFT"]
 
-                if not drifts:
+                for code, item, expected, actual, status in checks:
 
-                    print(f"[OK] {name}")
+                    if status == "COMPLIANT":
 
-                else:
+                        print(f"[OK]    {name:<5} {code} {item}")
 
-                    for cid, item, exp, act, _ in drifts:
+                    else:
 
-                        print(f"[DRIFT] {name} | {cid} ({item}) expected={exp} actual={act}")
-
+                        print(f"[DRIFT] {name:<5} {code} {item}: expected {expected}, actual {actual}")
 
 
-            elapsed = time.time() - t0
+                    csv_rows.append([
 
-            print(f"polled {len(devices)} devices in {elapsed:.2f}s")
+                        now_str, cycle, name, code,
+
+                        item, expected, actual, status, "NONE"
+
+                    ])
+
+
+            print(f"polled {len(devices)} devices in {elapsed:.1f}s")
+
+
+            with open(csv_file, "a", newline="") as f:
+
+                writer = csv.writer(f)
+
+                writer.writerows(csv_rows)
+
 
             time.sleep(interval)
+
 
     except KeyboardInterrupt:
 
@@ -309,9 +361,6 @@ def main():
 
 
 
-
-
 if __name__ == "__main__":
 
     main()
-

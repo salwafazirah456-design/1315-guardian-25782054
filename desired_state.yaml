@@ -1,19 +1,14 @@
-
 ---
 
 npm_xyz: "054"
 
 syslog_server: 10.0.137.128
 
-
-
 guardian:
 
   poll_interval: 15
 
   max_heal_attempts: 3
-
-
 
 router_policy:
 
@@ -26,8 +21,6 @@ router_policy:
     mask: 255.255.255.255
 
     description: PROTECTED_BY_GUARDIAN_054
-
-
 
 switch_policy:
 

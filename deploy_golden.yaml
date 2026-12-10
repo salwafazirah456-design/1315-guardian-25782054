@@ -12,7 +12,6 @@
     - desired_state.yaml
 
 
-
   tasks:
 
     - name: "[GS-01] Enforce router hostname"
@@ -25,8 +24,6 @@
 
       notify: Save Running Config
 
-
-
     - name: "[GS-02] Enforce syslog server"
 
       cisco.ios.ios_config:
@@ -36,8 +33,6 @@
           - "logging host {{ syslog_server }}"
 
       notify: Save Running Config
-
-
 
     - name: "[GS-03] Enforce critical loopback IP and description"
 
@@ -52,8 +47,6 @@
           - "ip address {{ router_policy.loopback.ip }} {{ router_policy.loopback.mask }}"
 
       notify: Save Running Config
-
-
 
     - name: "[GS-03] Enforce critical loopback UP (idempotent)"
 
@@ -70,7 +63,6 @@
       notify: Save Running Config
 
 
-
   handlers:
 
     - name: Save Running Config
@@ -81,8 +73,6 @@
 
           - write memory
 
-
-
 - name: Enforce Golden State on Switches
 
   hosts: switches
@@ -92,7 +82,6 @@
   vars_files:
 
     - desired_state.yaml
-
 
 
   tasks:
@@ -107,8 +96,6 @@
 
       notify: Save Running Config
 
-
-
     - name: "[GS-02] Enforce syslog server"
 
       cisco.ios.ios_config:
@@ -118,7 +105,6 @@
           - "logging host {{ syslog_server }}"
 
       notify: Save Running Config
-
 
 
     - name: "[GS-04] Enforce critical VLAN"
@@ -132,7 +118,6 @@
           - "name {{ switch_policy.critical_vlan.name }}"
 
       notify: Save Running Config
-
 
 
   handlers:
